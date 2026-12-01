@@ -41,7 +41,7 @@ async function generateUniqueActiveCode() {
 }
 
 app.get('/', (req, res) => {
-  res.json({ message: 'Serverul RedBlue functioneaza!' });
+  res.json({ message: 'RedBlue server is running!' });
 });
 
 // 1. Creare joc nou
@@ -50,7 +50,7 @@ app.post('/api/games', async (req, res) => {
     const { player1Name } = req.body;
 
     if (!player1Name || !player1Name.trim()) {
-      return res.status(400).json({ message: 'Numele jucatorului 1 este obligatoriu.' });
+      return res.status(400).json({ message: 'Player 1 name is required.' });
     }
 
     const code = await generateUniqueActiveCode();
@@ -66,7 +66,7 @@ app.post('/api/games', async (req, res) => {
 
     return res.status(201).json(newGame);
   } catch (err) {
-    return res.status(500).json({ message: 'Eroare la crearea jocului', error: err.message });
+    return res.status(500).json({ message: 'Error creating the game.', error: err.message });
   }
 });
 
@@ -76,7 +76,7 @@ app.post('/api/games/join', async (req, res) => {
     const { code, player2Name } = req.body;
 
     if (!code || !player2Name || !player2Name.trim()) {
-      return res.status(400).json({ success: false, message: 'Codul si numele jucatorului 2 sunt obligatorii.' });
+      return res.status(400).json({ success: false, message: 'Game code and player 2 name are required.' });
     }
 
     const normalizedCode = code.trim().toUpperCase();
@@ -87,11 +87,11 @@ app.post('/api/games/join', async (req, res) => {
     });
 
     if (!game) {
-      return res.status(404).json({ success: false, message: 'Jocul activ nu a fost gasit sau este deja finalizat.' });
+      return res.status(404).json({ success: false, message: 'Active game not found or already finished.' });
     }
 
     if (game.player2Name) {
-      return res.status(409).json({ success: false, message: 'Jocul are deja doi jucatori.' });
+      return res.status(409).json({ success: false, message: 'This game already has two players.' });
     }
 
     game.player2Name = player2Name.trim();
@@ -100,11 +100,11 @@ app.post('/api/games/join', async (req, res) => {
 
     return res.status(200).json({ success: true, game });
   } catch (err) {
-    return res.status(500).json({ success: false, message: 'Eroare la intrarea in joc', error: err.message });
+    return res.status(500).json({ success: false, message: 'Error joining the game.', error: err.message });
   }
 });
 
-// 3. Lista de jocuri (cu paginare si filtrare dupa status sau cod)
+// 3. lista de jocuri (cu paginare si filtrare dupa status sau cod)
 app.get('/api/games', async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
@@ -133,33 +133,33 @@ app.get('/api/games', async (req, res) => {
       games,
     });
   } catch (err) {
-    return res.status(500).json({ message: 'Eroare la preluarea listei de jocuri', error: err.message });
+    return res.status(500).json({ message: 'Error fetching the games list.', error: err.message });
   }
 });
 
-// 4. Detalii pentru un singur joc (dupa GUID)
+// 4. detalii pentru un singur joc (dupa GUID)
 app.get('/api/games/:guid', async (req, res) => {
   try {
     const game = await Game.findOne({ guid: req.params.guid });
 
     if (!game) {
-      return res.status(404).json({ message: 'Jocul nu a fost gasit.' });
+      return res.status(404).json({ message: 'Game not found.' });
     }
 
     return res.status(200).json(game);
   } catch (err) {
-    return res.status(500).json({ message: 'Eroare la preluarea detaliilor jocului', error: err.message });
+    return res.status(500).json({ message: 'Error fetching game details.', error: err.message });
   }
 });
 
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => {
-    console.log('Conectat la MongoDB');
+    console.log('Connected to MongoDB');
     app.listen(PORT, () => {
-      console.log(`Serverul ruleaza pe http://localhost:${PORT}`);
+      console.log(`Server running on http://localhost:${PORT}`);
     });
   })
   .catch((err) => {
-    console.error('Eroare la conectarea cu MongoDB:', err.message);
+    console.error('MongoDB connection error:', err.message);
   });
