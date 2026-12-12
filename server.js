@@ -13,6 +13,28 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 5000;
 
+// Valabilitatea codului de intrare: 10 minute (pentru test rapid poti pune temporar 1 * 60 * 1000)
+const CODE_EXPIRATION_MS = 10 * 60 * 1000;
+
+// Marcheaza automat ca 'expired' jocurile in asteptare carora le-a expirat timpul
+async function expireOldWaitingGames() {
+  const now = new Date();
+  const fallbackCutoff = new Date(now.getTime() - CODE_EXPIRATION_MS);
+
+  await Game.updateMany(
+    {
+      status: 'waiting',
+      $or: [
+        { expiresAt: { $lte: now } },
+        { expiresAt: { $exists: false }, createdAt: { $lte: fallbackCutoff } },
+      ],
+    },
+    {
+      $set: { status: 'expired' },
+    }
+  );
+}
+
 // Genereaza un cod random de exact 9 caractere
 function generateNineCharCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -25,6 +47,8 @@ function generateNineCharCode() {
 
 // Verifica sa nu existe alt joc activ cu acelasi cod
 async function generateUniqueActiveCode() {
+  await expireOldWaitingGames();
+
   let code;
   let exists = true;
 
@@ -54,6 +78,7 @@ app.post('/api/games', async (req, res) => {
     }
 
     const code = await generateUniqueActiveCode();
+    const expiresAt = new Date(Date.now() + CODE_EXPIRATION_MS);
 
     const newGame = await Game.create({
       code,
@@ -62,6 +87,7 @@ app.post('/api/games', async (req, res) => {
       currentRound: 1,
       player1Score: 0,
       player2Score: 0,
+      expiresAt,
     });
 
     return res.status(201).json(newGame);
@@ -79,6 +105,8 @@ app.post('/api/games/join', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Game code and player 2 name are required.' });
     }
 
+    await expireOldWaitingGames();
+
     const normalizedCode = code.trim().toUpperCase();
 
     const game = await Game.findOne({
@@ -87,7 +115,28 @@ app.post('/api/games/join', async (req, res) => {
     });
 
     if (!game) {
+      const expiredGame = await Game.findOne({
+        code: normalizedCode,
+        status: 'expired',
+      }).sort({ createdAt: -1 });
+
+      if (expiredGame) {
+        return res.status(410).json({
+          success: false,
+          message: 'This game code has expired (10 minutes passed). Please generate a new code.',
+        });
+      }
+
       return res.status(404).json({ success: false, message: 'Active game not found or already finished.' });
+    }
+
+    if (game.status === 'waiting' && game.expiresAt && game.expiresAt <= new Date()) {
+      game.status = 'expired';
+      await game.save();
+      return res.status(410).json({
+        success: false,
+        message: 'This game code has expired (10 minutes passed). Please generate a new code.',
+      });
     }
 
     if (game.player2Name) {
@@ -96,6 +145,7 @@ app.post('/api/games/join', async (req, res) => {
 
     game.player2Name = player2Name.trim();
     game.status = 'ongoing';
+    game.expiresAt = null;
     await game.save();
 
     return res.status(200).json({ success: true, game });
@@ -104,9 +154,11 @@ app.post('/api/games/join', async (req, res) => {
   }
 });
 
-// 3. lista de jocuri (cu paginare si filtrare dupa status sau cod)
+// 3. Lista de jocuri (cu paginare si filtrare dupa status sau cod)
 app.get('/api/games', async (req, res) => {
   try {
+    await expireOldWaitingGames();
+
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const pageSize = Math.max(parseInt(req.query.pageSize, 10) || 10, 1);
     const { status, code } = req.query;
@@ -137,13 +189,24 @@ app.get('/api/games', async (req, res) => {
   }
 });
 
-// 4. detalii pentru un singur joc (dupa GUID)
+// 4. Detalii pentru un singur joc (dupa GUID)
 app.get('/api/games/:guid', async (req, res) => {
   try {
     const game = await Game.findOne({ guid: req.params.guid });
 
     if (!game) {
       return res.status(404).json({ message: 'Game not found.' });
+    }
+
+    if (game.status === 'waiting') {
+      const expirationDate = game.expiresAt
+        ? new Date(game.expiresAt)
+        : new Date(new Date(game.createdAt).getTime() + CODE_EXPIRATION_MS);
+
+      if (expirationDate <= new Date()) {
+        game.status = 'expired';
+        await game.save();
+      }
     }
 
     return res.status(200).json(game);
@@ -156,6 +219,15 @@ mongoose
   .connect(process.env.MONGO_URI)
   .then(() => {
     console.log('Connected to MongoDB');
+    expireOldWaitingGames().catch((err) =>
+      console.error('Error expiring old games:', err.message)
+    );
+    setInterval(() => {
+      expireOldWaitingGames().catch((err) =>
+        console.error('Error expiring old games:', err.message)
+      );
+    }, 60 * 1000);
+
     app.listen(PORT, () => {
       console.log(`Server running on http://localhost:${PORT}`);
     });

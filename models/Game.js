@@ -39,8 +39,12 @@ const gameSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['waiting', 'ongoing', 'finished', 'abandoned'],
+      enum: ['waiting', 'ongoing', 'finished', 'abandoned', 'expired'],
       default: 'waiting',
+    },
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 10 * 60 * 1000),
     },
   },
   { timestamps: true }
