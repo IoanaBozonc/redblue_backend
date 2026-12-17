@@ -1,6 +1,44 @@
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 
+const roundSchema = new mongoose.Schema(
+  {
+    roundNumber: {
+      type: Number,
+      required: true,
+      min: 1,
+      max: 10,
+    },
+    player1Choice: {
+      type: String,
+      enum: ['RED', 'BLUE'],
+      required: true,
+    },
+    player2Choice: {
+      type: String,
+      enum: ['RED', 'BLUE'],
+      required: true,
+    },
+    player1Score: {
+      type: Number,
+      required: true,
+    },
+    player2Score: {
+      type: Number,
+      required: true,
+    },
+    multiplier: {
+      type: Number,
+      default: 1,
+    },
+    completedAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: false }
+);
+
 const gameSchema = new mongoose.Schema(
   {
     guid: {
@@ -36,6 +74,34 @@ const gameSchema = new mongoose.Schema(
     currentRound: {
       type: Number,
       default: 1,
+      min: 1,
+      max: 10,
+    },
+    currentRoundChoices: {
+      player1: {
+        type: String,
+        enum: ['RED', 'BLUE', null],
+        default: null,
+      },
+      player2: {
+        type: String,
+        enum: ['RED', 'BLUE', null],
+        default: null,
+      },
+    },
+    rounds: {
+      type: [roundSchema],
+      default: [],
+    },
+    player1Result: {
+      type: String,
+      enum: ['win', 'lose', null],
+      default: null,
+    },
+    player2Result: {
+      type: String,
+      enum: ['win', 'lose', null],
+      default: null,
     },
     status: {
       type: String,
