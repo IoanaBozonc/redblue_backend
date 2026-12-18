@@ -68,6 +68,26 @@ app.get('/', (req, res) => {
   res.json({ message: 'RedBlue server is running!' });
 });
 
+// Endpoint de health-check pentru statusul serverului si conexiunea la MongoDB
+app.get('/api/health', (req, res) => {
+  const dbStates = {
+    0: 'disconnected',
+    1: 'connected',
+    2: 'connecting',
+    3: 'disconnecting',
+  };
+
+  const dbStatus = dbStates[mongoose.connection.readyState] || 'unknown';
+  const isHealthy = dbStatus === 'connected';
+
+  res.status(isHealthy ? 200 : 503).json({
+    status: isHealthy ? 'ok' : 'degraded',
+    database: dbStatus,
+    uptimeSeconds: Math.floor(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // 1. Creare joc nou
 app.post('/api/games', async (req, res) => {
   try {
