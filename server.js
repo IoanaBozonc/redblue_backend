@@ -2,19 +2,78 @@ const dns = require('dns');
 dns.setServers(['8.8.8.8', '1.1.1.1']);
 
 require('dotenv').config();
+const http = require('http');
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
+const { Server } = require('socket.io');
 const Game = require('./models/Game');
+const {
+  TOTAL_ROUNDS,
+  isValidChoice,
+  calculateRoundScores,
+  getMatchResults,
+} = require('./utils/scoring');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Server HTTP comun pentru Express + Socket.IO
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST'],
+  },
+});
+
 const PORT = process.env.PORT || 5000;
 
-// Valabilitatea codului de intrare: 10 minute (pentru test rapid poti pune temporar 1 * 60 * 1000)
+// Valabilitatea codului de intrare: 10 minute
 const CODE_EXPIRATION_MS = 10 * 60 * 1000;
+
+// Coada per joc pentru a evita suprascrierea daca ambii jucatori aleg in aceeasi milisecunda
+const gameLocks = new Map();
+
+function withGameLock(guid, task) {
+  const previous = gameLocks.get(guid) || Promise.resolve();
+  const next = previous.then(task, task);
+  gameLocks.set(
+    guid,
+    next.finally(() => {
+      if (gameLocks.get(guid) === next) {
+        gameLocks.delete(guid);
+      }
+    })
+  );
+  return next;
+}
+
+// Pregateste starea jocului pentru clienti fara a dezvalui alegerea secreta din runda curenta
+function serializeGame(game) {
+  const choices = game.currentRoundChoices || { player1: null, player2: null };
+
+  return {
+    guid: game.guid,
+    code: game.code,
+    player1Name: game.player1Name,
+    player1Score: game.player1Score,
+    player2Name: game.player2Name,
+    player2Score: game.player2Score,
+    currentRound: game.currentRound,
+    totalRounds: TOTAL_ROUNDS,
+    rounds: Array.isArray(game.rounds) ? game.rounds : [],
+    player1HasChosen: Boolean(choices.player1),
+    player2HasChosen: Boolean(choices.player2),
+    player1Result: game.player1Result || null,
+    player2Result: game.player2Result || null,
+    status: game.status,
+    expiresAt: game.expiresAt,
+    createdAt: game.createdAt,
+    updatedAt: game.updatedAt,
+  };
+}
 
 // Marcheaza automat ca 'expired' jocurile in asteptare carora le-a expirat timpul
 async function expireOldWaitingGames() {
@@ -64,6 +123,161 @@ async function generateUniqueActiveCode() {
   return code;
 }
 
+// ==================== SOCKET.IO (REAL-TIME GAMEPLAY) ====================
+io.on('connection', (socket) => {
+  console.log(`Socket connected: ${socket.id}`);
+
+  // 1. Conectare in camera jocului
+  socket.on('join_game', async ({ guid, playerRole } = {}) => {
+    try {
+      if (!guid) {
+        socket.emit('game_error', { message: 'Game GUID is required.' });
+        return;
+      }
+
+      const game = await Game.findOne({ guid });
+      if (!game) {
+        socket.emit('game_error', { message: 'Game not found.' });
+        return;
+      }
+
+      socket.join(guid);
+
+      const choices = game.currentRoundChoices || { player1: null, player2: null };
+      const myCurrentChoice =
+        playerRole === 'player1'
+          ? choices.player1
+          : playerRole === 'player2'
+          ? choices.player2
+          : null;
+
+      socket.emit('game_state', {
+        game: serializeGame(game),
+        myCurrentChoice,
+      });
+    } catch (err) {
+      socket.emit('game_error', { message: 'Failed to join game room.' });
+    }
+  });
+
+  // 2. Trimiterea alegerii RED / BLUE intr-o runda
+  socket.on('submit_choice', async ({ guid, playerRole, choice } = {}) => {
+    if (!guid || !['player1', 'player2'].includes(playerRole) || !isValidChoice(choice)) {
+      socket.emit('game_error', { message: 'Invalid game choice payload.' });
+      return;
+    }
+
+    await withGameLock(guid, async () => {
+      try {
+        const game = await Game.findOne({ guid });
+
+        if (!game) {
+          socket.emit('game_error', { message: 'Game not found.' });
+          return;
+        }
+
+        if (game.status !== 'ongoing') {
+          socket.emit('game_error', { message: 'This game is not currently active.' });
+          return;
+        }
+
+        if (!game.currentRoundChoices) {
+          game.currentRoundChoices = { player1: null, player2: null };
+        }
+        if (!Array.isArray(game.rounds)) {
+          game.rounds = [];
+        }
+
+        if (game.currentRoundChoices[playerRole]) {
+          socket.emit('game_error', { message: 'You already locked in your choice for this round.' });
+          return;
+        }
+
+        const normalizedChoice = choice.toUpperCase();
+        game.currentRoundChoices[playerRole] = normalizedChoice;
+
+        const p1Choice = game.currentRoundChoices.player1;
+        const p2Choice = game.currentRoundChoices.player2;
+
+        // Daca a ales doar un jucator, salvam si anuntam ca asteptam adversarul
+        if (!p1Choice || !p2Choice) {
+          await game.save();
+
+          socket.emit('choice_confirmed', {
+            roundNumber: game.currentRound,
+            choice: normalizedChoice,
+          });
+
+          io.to(guid).emit('game_state', {
+            game: serializeGame(game),
+          });
+          return;
+        }
+
+        // Ambii jucatori au ales -> calculam scorul rundei
+        const completedRoundNumber = game.currentRound;
+        const roundScores = calculateRoundScores(p1Choice, p2Choice, completedRoundNumber);
+
+        const roundRecord = {
+          roundNumber: completedRoundNumber,
+          player1Choice: p1Choice,
+          player2Choice: p2Choice,
+          player1Score: roundScores.player1Score,
+          player2Score: roundScores.player2Score,
+          multiplier: roundScores.multiplier,
+          completedAt: new Date(),
+        };
+
+        game.rounds.push(roundRecord);
+        game.player1Score += roundScores.player1Score;
+        game.player2Score += roundScores.player2Score;
+        game.currentRoundChoices = { player1: null, player2: null };
+
+        const isFinalRound = completedRoundNumber >= TOTAL_ROUNDS;
+
+        if (isFinalRound) {
+          const results = getMatchResults(game.player1Score, game.player2Score);
+          game.status = 'finished';
+          game.player1Result = results.player1Result;
+          game.player2Result = results.player2Result;
+        } else {
+          game.currentRound = completedRoundNumber + 1;
+        }
+
+        await game.save();
+
+        const serialized = serializeGame(game);
+
+        // Trimitem rezultatul rundei la amandoi
+        io.to(guid).emit('round_result', {
+          round: roundRecord,
+          game: serialized,
+        });
+
+        // Daca s-a terminat runda 10, anuntam finalul; altfel anuntam runda urmatoare
+        if (isFinalRound) {
+          io.to(guid).emit('game_finished', {
+            game: serialized,
+          });
+        } else {
+          io.to(guid).emit('round_started', {
+            roundNumber: game.currentRound,
+            game: serialized,
+          });
+        }
+      } catch (err) {
+        console.error('Error in submit_choice:', err.message);
+        socket.emit('game_error', { message: 'Could not process your choice.' });
+      }
+    });
+  });
+
+  socket.on('disconnect', () => {
+    console.log(`Socket disconnected: ${socket.id}`);
+  });
+});
+
+// ==================== REST API ROUTES ====================
 app.get('/', (req, res) => {
   res.json({ message: 'RedBlue server is running!' });
 });
@@ -107,10 +321,12 @@ app.post('/api/games', async (req, res) => {
       currentRound: 1,
       player1Score: 0,
       player2Score: 0,
+      currentRoundChoices: { player1: null, player2: null },
+      rounds: [],
       expiresAt,
     });
 
-    return res.status(201).json(newGame);
+    return res.status(201).json(serializeGame(newGame));
   } catch (err) {
     return res.status(500).json({ message: 'Error creating the game.', error: err.message });
   }
@@ -168,7 +384,16 @@ app.post('/api/games/join', async (req, res) => {
     game.expiresAt = null;
     await game.save();
 
-    return res.status(200).json({ success: true, game });
+    const serialized = serializeGame(game);
+
+    // Anunta instant Player 1 (care asteapta in camera) ca meciul a inceput
+    io.to(game.guid).emit('game_started', { game: serialized });
+    io.to(game.guid).emit('round_started', {
+      roundNumber: game.currentRound,
+      game: serialized,
+    });
+
+    return res.status(200).json({ success: true, game: serialized });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Error joining the game.', error: err.message });
   }
@@ -202,7 +427,7 @@ app.get('/api/games', async (req, res) => {
       pageSize,
       totalGames,
       totalPages: Math.ceil(totalGames / pageSize),
-      games,
+      games: games.map(serializeGame),
     });
   } catch (err) {
     return res.status(500).json({ message: 'Error fetching the games list.', error: err.message });
@@ -229,7 +454,7 @@ app.get('/api/games/:guid', async (req, res) => {
       }
     }
 
-    return res.status(200).json(game);
+    return res.status(200).json(serializeGame(game));
   } catch (err) {
     return res.status(500).json({ message: 'Error fetching game details.', error: err.message });
   }
@@ -248,8 +473,8 @@ mongoose
       );
     }, 60 * 1000);
 
-    app.listen(PORT, () => {
-      console.log(`Server running on http://localhost:${PORT}`);
+    server.listen(PORT, () => {
+      console.log(`Server running with Socket.IO on http://localhost:${PORT}`);
     });
   })
   .catch((err) => {
