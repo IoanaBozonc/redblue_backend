@@ -33,8 +33,10 @@ const PORT = process.env.PORT || 5000;
 // Valabilitatea codului de intrare: 10 minute
 const CODE_EXPIRATION_MS = 10 * 60 * 1000;
 
-// Coada per joc pentru a evita suprascrierea daca ambii jucatori aleg in aceeasi milisecunda
+// Coada per joc pentru a evita suprascrierea daca ambii jucatori actioneaza simultan
 const gameLocks = new Map();
+// Pastreaza temporar guid-ul rematch-ului ca sa nu se creeze 2 camere daca ambii apasa odata
+const rematchCache = new Map();
 
 function withGameLock(guid, task) {
   const previous = gameLocks.get(guid) || Promise.resolve();
@@ -85,7 +87,7 @@ async function expireOldWaitingGames() {
       status: 'waiting',
       $or: [
         { expiresAt: { $lte: now } },
-        { expiresAt: { $exists: false }, createdAt: { $lte: fallbackCutoff } },
+        { expiresAt: { $exists: false }, createdAt: {$lte: fallbackCutoff } },
       ],
     },
     {
@@ -268,6 +270,65 @@ io.on('connection', (socket) => {
       } catch (err) {
         console.error('Error in submit_choice:', err.message);
         socket.emit('game_error', { message: 'Could not process your choice.' });
+      }
+    });
+  });
+
+  // 3. Rematch instant intre aceiasi 2 jucatori (creeaza un meci nou si ii muta pe amandoi)
+  socket.on('request_rematch', async ({ guid } = {}) => {
+    if (!guid) {
+      socket.emit('game_error', { message: 'Game GUID is required for rematch.' });
+      return;
+    }
+
+    await withGameLock(guid, async () => {
+      try {
+        const oldGame = await Game.findOne({ guid });
+        if (!oldGame) {
+          socket.emit('game_error', { message: 'Original game not found.' });
+          return;
+        }
+
+        if (oldGame.status !== 'finished') {
+          socket.emit('game_error', { message: 'Rematch is only available after the match ends.' });
+          return;
+        }
+
+        if (!oldGame.player1Name || !oldGame.player2Name) {
+          socket.emit('game_error', { message: 'Both players are required for a rematch.' });
+          return;
+        }
+
+        // Daca un rematch a fost creat deja pentru acest meci, refolosim camera noua
+        if (rematchCache.has(guid)) {
+          io.to(guid).emit('rematch_created', { newGuid: rematchCache.get(guid) });
+          return;
+        }
+
+        const code = await generateUniqueActiveCode();
+        const newGame = await Game.create({
+          code,
+          player1Name: oldGame.player1Name,
+          player2Name: oldGame.player2Name,
+          status: 'ongoing',
+          currentRound: 1,
+          player1Score: 0,
+          player2Score: 0,
+          currentRoundChoices: { player1: null, player2: null },
+          rounds: [],
+          expiresAt: null,
+        });
+
+        rematchCache.set(guid, newGame.guid);
+        setTimeout(() => rematchCache.delete(guid), 60 * 1000);
+
+        io.to(guid).emit('rematch_created', {
+          newGuid: newGame.guid,
+          game: serializeGame(newGame),
+        });
+      } catch (err) {
+        console.error('Error in request_rematch:', err.message);
+        socket.emit('game_error', { message: 'Could not start a rematch.' });
       }
     });
   });
