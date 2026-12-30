@@ -15,15 +15,17 @@ const {
   getMatchResults,
 } = require('./utils/scoring');
 
+const ALLOWED_ORIGIN = process.env.CLIENT_URL || '*';
+
 const app = express();
-app.use(cors());
+app.use(cors({ origin: ALLOWED_ORIGIN }));
 app.use(express.json());
 
 // Server HTTP comun pentru Express + Socket.IO
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: ALLOWED_ORIGIN,
     methods: ['GET', 'POST'],
   },
 });
