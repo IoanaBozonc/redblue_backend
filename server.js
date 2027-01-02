@@ -14,6 +14,10 @@ const {
   calculateRoundScores,
   getMatchResults,
 } = require('./utils/scoring');
+const {
+  validatePlayerName,
+  validateGameCode,
+} = require('./utils/validation');
 
 const ALLOWED_ORIGIN = process.env.CLIENT_URL || '*';
 
@@ -89,7 +93,7 @@ async function expireOldWaitingGames() {
       status: 'waiting',
       $or: [
         { expiresAt: { $lte: now } },
-        { expiresAt: { $exists: false }, createdAt: {$lte: fallbackCutoff } },
+        { expiresAt: { $exists: false }, createdAt: { $lte: fallbackCutoff } },
       ],
     },
     {
@@ -368,10 +372,9 @@ app.get('/api/health', (req, res) => {
 // 1. Creare joc nou
 app.post('/api/games', async (req, res) => {
   try {
-    const { player1Name } = req.body;
-
-    if (!player1Name || !player1Name.trim()) {
-      return res.status(400).json({ message: 'Player 1 name is required.' });
+    const nameCheck = validatePlayerName(req.body?.player1Name, 'Player 1 name');
+    if (!nameCheck.valid) {
+      return res.status(400).json({ message: nameCheck.message });
     }
 
     const code = await generateUniqueActiveCode();
@@ -379,7 +382,7 @@ app.post('/api/games', async (req, res) => {
 
     const newGame = await Game.create({
       code,
-      player1Name: player1Name.trim(),
+      player1Name: nameCheck.value,
       status: 'waiting',
       currentRound: 1,
       player1Score: 0,
@@ -398,15 +401,19 @@ app.post('/api/games', async (req, res) => {
 // 2. Intrare intr-un joc existent
 app.post('/api/games/join', async (req, res) => {
   try {
-    const { code, player2Name } = req.body;
+    const codeCheck = validateGameCode(req.body?.code);
+    if (!codeCheck.valid) {
+      return res.status(400).json({ success: false, message: codeCheck.message });
+    }
 
-    if (!code || !player2Name || !player2Name.trim()) {
-      return res.status(400).json({ success: false, message: 'Game code and player 2 name are required.' });
+    const nameCheck = validatePlayerName(req.body?.player2Name, 'Player 2 name');
+    if (!nameCheck.valid) {
+      return res.status(400).json({ success: false, message: nameCheck.message });
     }
 
     await expireOldWaitingGames();
 
-    const normalizedCode = code.trim().toUpperCase();
+    const normalizedCode = codeCheck.value;
 
     const game = await Game.findOne({
       code: normalizedCode,
@@ -442,7 +449,7 @@ app.post('/api/games/join', async (req, res) => {
       return res.status(409).json({ success: false, message: 'This game already has two players.' });
     }
 
-    game.player2Name = player2Name.trim();
+    game.player2Name = nameCheck.value;
     game.status = 'ongoing';
     game.expiresAt = null;
     await game.save();
